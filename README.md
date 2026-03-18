@@ -1,188 +1,171 @@
-## ESP32-S3 TODO 小工具
+## ESP32-S3 MSToDo Dash
 
-[![Platform](https://img.shields.io/badge/Platform-ESP32--S3-blue)](#) [![Framework](https://img.shields.io/badge/Framework-ESP--IDF%206.0-green)](#) [![UI](https://img.shields.io/badge/UI-LVGL%208.3-purple)](#) [![Backend](https://img.shields.io/badge/Backend-Flask%20%2B%20Microsoft%20Graph-orange)](#)
+[![Platform](https://img.shields.io/badge/Platform-ESP32--S3-blue)](#) [![Framework](https://img.shields.io/badge/Framework-ESP--IDF%206.0-green)](#) [![UI](https://img.shields.io/badge/UI-LVGL%208.3-purple)](#) [![Backend](https://img.shields.io/badge/Backend-Bridge%20%28HTTP%20%2F%20MQTT%29-orange)](#)
 
-一个基于 **ESP32-S3 + LVGL** 的待办事项小工具，界面显示跑在 240x320 LCD 上，通过 HTTP 与后端 **Flask** 服务交互，支持触摸操作、滚动列表、长按查看详情等功能。
+一个基于 **ESP32-S3 + LVGL** 的待办显示面板。设备端不直接访问 Microsoft Graph，不处理 token；只负责：
+
+- 接收 Bridge 下发的任务快照并渲染
+- 用户点击后发送 `set_completed` 命令给 Bridge
+
+当前对接后端为 [`MicrosoftToDo-Telegram-AIBot` 的 `claw-next-esp32` 分支](https://github.com/Shattered217/MicrosoftToDo-Telegram-AIBot/tree/claw-next-esp32)。
 
 ### 实物展示
 
 ![实物展示](https://github.com/user-attachments/assets/11a68bc5-abc1-45bf-9296-c2306b532e7d)
 
+---
+
 ### 功能特点
 
-- **待办事项展示**
-  - 显示来自服务器的 TODO 列表（当前最多 `MAX_TODOS = 6` 条）
-  - 支持滚动查看任务（超过 3 条时自动出现滚动）
-  - 任务卡片支持颜色区分完成/未完成状态
-- **触摸交互**
-  - 短按任务卡片：切换完成/未完成（立即同步到服务器）
-  - 长按任务卡片：弹出半透明遮罩，显示任务详细内容
-  - 点击遮罩空白区域关闭详情
-- **顶部标题栏交互**
-  - 顶栏显示标题“待办事项”
-  - 点击顶栏：**立即向服务器刷新 TODO 列表**
-  - 顶栏点击刷新会重置自动刷新计时
-- **底部状态栏**
-  - 显示当前日期时间，格式：`MM-DD  HH:MM:SS`
-  - 使用 SNTP 网络对时（UTC+8）
-- **自动刷新策略**
-  - 上电后首次获取一次 TODO 列表
-  - 之后每 **30 分钟** 自动从服务器刷新一次
-  - 手动点击顶栏可随时触发刷新
-- **HTTP API Key 鉴权**
-  - 所有与 Flask 后端的请求都携带 `X-API-Key` 头
-  - 简单安全地限制访问来源
+- **双连接模式**
+  - HTTP（LAN）：ESP32 主动轮询 Bridge 拉取快照
+  - MQTT（WAN）：ESP32 订阅 `tasks`，发布 `cmd`
+- **任务展示**
+  - 最多显示 `MAX_TODOS = 6` 条
+  - 根据完成状态显示不同样式
+  - 时间标签支持日期/日期时间
+- **交互体验**
+  - 短按：完成状态切换（乐观更新，失败自动回退）
+  - 长按：弹窗显示 `note`（任务简介）
+  - 顶栏点击：触发手动刷新
+- **系统能力**
+  - WiFi 连接管理 + SNTP 对时
+  - HTTP 轮询与 MQTT 订阅均支持断线恢复
 
 ---
 
-### 目录结构简要说明
+### 架构说明
 
-- `main/`
-  - `main.c`  
-    ESP32 应用入口：初始化 LCD/LVGL、WiFi、SNTP、TODO 客户端，主循环处理 LVGL 和 TODO 刷新逻辑。
-  - `todo_ui.c` / `todo_ui.h`  
-    使用 LVGL 实现的 UI 界面（标题栏、滚动列表、底栏时间、长按详情弹窗、顶栏点击刷新等）。
-  - `todo_client.c` / `todo_client.h`  
-    ESP32 侧 HTTP 客户端，负责与 Flask 后端交互（获取列表、切换完成状态、创建任务），基于 `esp_http_client` + `cJSON`。
-  - `lvgl_driver.c` / `lvgl_driver.h`  
-    LVGL 驱动封装，注册显示驱动与缓冲区。
-  - `lcd_driver.c` / `lcd_driver.h` + `Vernon_ST7789T/`  
-    ST7789T LCD 驱动，包含 RGB/BGR 配置、MADCTL 修正等。
-  - `touch_driver.c` / `touch_driver.h` / `touch_cst328.c`  
-    电容触摸屏 CST328 驱动，基于 ESP-IDF v6 新 I2C Master API。
-  - `wifi_manager.c` / `wifi_manager.h`  
-    WiFi STA 连接管理（连接到你的局域网）。
-  - `lv_conf.h`  
-    LVGL 配置文件，仅启用必须的字体（Montserrat 14/22 + 自定义中文字体）。
-  - `lv_font_chinese_14.c`  
-    自定义中文字体，用于标题、正文、提示文字显示中文。
+- **ESP32 设备**
+  - 只渲染快照，不持有 Microsoft 账号凭据
+  - 发送用户操作命令给 Bridge
+- **Bridge 服务（`claw-next-esp32`）**
+  - 负责对接 Microsoft To Do / Graph
+  - 提供 HTTP API 与 MQTT Topic
+  - 可执行 `set_completed` 并回传新快照
+
+---
+
+### 快照与命令协议
+
+当前固件使用如下字段（已与项目代码一致）：
+
+#### Snapshot（Bridge -> ESP32）
+
+```json
+{
+  "device_id": "esp32-1",
+  "tasks": [
+    {
+      "task_id": "AQMkADAw...",
+      "list_id": "AQMkADAw...",
+      "title": "测试任务",
+      "status": "notStarted",
+      "due": "2026-03-18",
+      "reminder": "2026-03-18 18:00",
+      "note": "任务简介（可选）"
+    }
+  ],
+  "timestamp": "2026-03-18T08:24:53+08:00"
+}
+```
+
+#### Command（ESP32 -> Bridge）
+
+```json
+{
+  "op": "set_completed",
+  "task_id": "AQMkADAw...",
+  "list_id": "AQMkADAw...",
+  "completed": true
+}
+```
+
+---
+
+### 传输模式
+
+#### HTTP 模式（推荐局域网）
+
+- 快照拉取：`GET <BRIDGE_URL>/api/snapshot?device_id=<id>&limit=6`
+- 命令发送：`POST <BRIDGE_URL>/api/cmd`
+- 刷新策略：启动后立即拉取 + 按间隔自动拉取 + 顶栏手动触发
+
+#### MQTT 模式（推荐异地/WAN）
+
+- 订阅快照：`mstodo/<device_id>/tasks`
+- 发布命令：`mstodo/<device_id>/cmd`
+- 可选 ACK：`mstodo/<device_id>/ack`
+
+---
+
+### 目录结构（核心）
+
+- `main/main.c`：应用入口、模式选择、主循环
+- `main/todo_ui.c` / `main/todo_ui.h`：LVGL 页面与交互逻辑
+- `main/todo_client.c` / `main/todo_client.h`：后端抽象、快照投递
+- `main/todo_backend_http.c` / `main/todo_backend_http.h`：HTTP 轮询与 cmd
+- `main/todo_backend_mqtt.c` / `main/todo_backend_mqtt.h`：MQTT 订阅与 cmd
+- `main/todo_snapshot_parser.c` / `main/todo_snapshot_parser.h`：快照字段解析
+- `main/lvgl_driver.*`、`main/lcd_driver.*`、`main/touch_driver.*`：显示与触摸驱动
 
 ---
 
 ### 硬件需求
 
-- **微雪电子 2.8 寸 ESP32-S3 屏幕套件**  
-  （集成 ESP32-S3、240x320 LCD 和电容触摸，项目已按该套件的引脚和屏幕参数适配）
-
-> 更详细的原理图与引脚定义请参考微雪电子官方文档，本仓库中的 `main.c` 与 `touch_driver.h` 已经按该套件默认引脚进行配置。
+- 微雪电子 2.8 寸 ESP32-S3 屏幕套件（240x320 LCD + 电容触摸）
 
 ---
 
 ### 软件环境
 
-- ESP-IDF **v5.x / v6.x**（本工程按 v6 API 适配）
-- Python 3.8+（用于运行 Flask 后端）
-- UV（推荐）
+- ESP-IDF `v6.0`（本工程按 v6 API 适配）
+- Python 3.8+（仅用于 Bridge 侧）
+- UV（Bridge 侧依赖管理，推荐）
 
 ---
 
-### 后端（Flask）快速启动
+### Bridge 项目与分支
 
-> 本项目的 Flask 后端示例代码位于单独仓库：  
-> [`MicrosoftToDo-Telegram-AIBot` `feature/esp32-flask-server`](https://github.com/Shattered217/MicrosoftToDo-Telegram-AIBot/tree/feature/esp32-flask-server)
+请使用以下仓库分支作为服务端：
 
-1. 克隆后端仓库分支并进入目录：
-
-   ```bash
-   git clone -b feature/esp32-flask-server https://github.com/Shattered217/MicrosoftToDo-Telegram-AIBot.git
-   cd MicrosoftToDo-Telegram-AIBot/esp32_server
-   ```
-
-2. 使用 uv 安装依赖并运行（推荐）：
-
-   ```bash
-   # 安装 uv（如尚未安装）
-   pip install uv
-
-   # 安装依赖
-   uv sync
-   ```
-
-3. 参照 [`env_example.txt`](https://github.com/Shattered217/MicrosoftToDo-Telegram-AIBot/blob/feature/esp32-flask-server/env_example.txt)自定义配置后启动 Flask 服务：
-
-   ```bash
-   uv run python app.py
-   ```
-
-   请确认你的 IP，并在 ESP32 端配置为 `SERVER_URL`。以及放在公网的话请修改密钥。
+- [`Shattered217/MicrosoftToDo-Telegram-AIBot` `claw-next-esp32`](https://github.com/Shattered217/MicrosoftToDo-Telegram-AIBot/tree/claw-next-esp32)
 
 ---
 
 ### ESP32 端配置
 
-本项目使用 **Kconfig** 管理配置，WiFi、服务器地址、API Key 均通过菜单配置，无需修改源代码。
-
-#### 方法一：菜单配置（推荐）
+运行：
 
 ```bash
 idf.py menuconfig
 ```
 
-在菜单中进入 **Component config** → **TODO App Configuration**，修改：
+进入 `Component config -> TODO App Configuration` 配置下列项：
 
-| 配置项                         | 说明                                                |
-| ------------------------------ | --------------------------------------------------- |
-| **Flask Server URL**           | 你的 Flask 后端地址，如 `http://192.168.1.100:5000` |
-| **API Key for authentication** | 与 Flask 后端一致的密钥                             |
-| **WiFi SSID**                  | WiFi 网络名称                                       |
-| **WiFi Password**              | WiFi 密码                                           |
-
-保存退出后执行 `idf.py build`。
-
-#### 方法二：编辑 sdkconfig
-
-首次编译后会生成 `sdkconfig`，可直接编辑其中的：
-
-- `CONFIG_TODO_SERVER_URL`
-- `CONFIG_TODO_API_KEY`
-- `CONFIG_WIFI_SSID`
-- `CONFIG_WIFI_PASSWORD`
-
-### HTTP 接口
-
-- **获取任务列表**
-
-  ```http
-  GET /api/todos?limit=6
-  X-API-Key: esp32-todo-secret-key-2025
-  ```
-
-  响应示例：
-
-  ```json
-  {
-    "value": [
-      {
-        "id": "AQMkADAwATM3...",
-        "listId": "AQMkADAwATM3...",
-        "title": "任务标题",
-        "body": "任务内容",
-        "isCompleted": false,
-        "importance": "normal",
-        "lastModifiedDateTime": "2025-01-30T10:00:00Z"
-      }
-    ],
-    "listId": "AQMkADAwATM3..." // 默认列表ID
-  }
-  ```
-
-- **切换任务完成状态**
-
-  ```http
-  POST /api/todos/{完整任务ID}/complete
-  X-API-Key: esp32-todo-secret-key-2025
-  Content-Type: application/json
-
-  {
-    "listId": "对应的列表ID"
-  }
-  ```
-
-  ESP32 端由 `todo_client_set_completed()` 负责构造并发送该请求。
+| 配置项 | 说明 |
+| --- | --- |
+| `Connection Mode` | 选择 `HTTP` 或 `MQTT` |
+| `WiFi SSID` | 无线网络名称 |
+| `WiFi Password` | 无线网络密码 |
+| `Device ID` | 设备唯一标识，两种模式都需要 |
+| `Bridge Base URL` | HTTP 模式下 Bridge 根地址（如 `http://192.168.1.10:7070`） |
+| `HTTP Auto-refresh Interval (seconds)` | HTTP 自动拉取间隔 |
+| `MQTT Broker URI` | MQTT 模式下 broker 地址（如 `mqtt://192.168.1.10:1883`） |
+| `MQTT Username` | MQTT 用户名（可空） |
+| `MQTT Password` | MQTT 密码（可空） |
 
 ---
 
-### 如果这个项目对你有帮助 🙂
+### 构建与烧录
 
-- **欢迎点一个 Star ⭐**，我很需要它 💖
-- 也欢迎 Fork / 提 Issue，一起把这个 ESP32-S3 TODO 面板打磨得更好
+```bash
+idf.py build
+idf.py -p <PORT> flash monitor
+```
+
+---
+
+### 说明
+
+如果这个项目对你有帮助，欢迎 Star / Issue / PR，一起把 ESP32-S3 待办面板做得更稳更好用。

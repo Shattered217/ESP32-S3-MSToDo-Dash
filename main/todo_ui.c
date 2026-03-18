@@ -36,8 +36,15 @@ static bool header_refresh_requested = false;
 
 static bool click_processing = false;
 static uint32_t last_click_time = 0;
-#define CLICK_DEBOUNCE_MS 500 
-#define FOOTER_HEIGHT 40 // 底栏高度
+#define CLICK_DEBOUNCE_MS 500
+#define FOOTER_HEIGHT 40
+
+/* 延迟执行 cmd 的上下文（跨 lv_timer 传递） */
+typedef struct {
+    int  index;
+    bool new_status;
+    bool prev_status;
+} cmd_ctx_t;
 
 #define COLOR_BACKGROUND    lv_color_hex(0xF5F5F5) // 背景色
 #define COLOR_PRIMARY       lv_color_make(174, 173, 227) // 主题色
@@ -92,7 +99,62 @@ static void close_detail_popup_bg(lv_event_t *e)
 }
 
 /**
- * @brief TODO项点击事件回调（短按：切换状态）
+ * @brief 将单个卡片渲染为"已完成"或"未完成"外观
+ */
+static void apply_item_visual(int index, bool is_completed)
+{
+    if (index < 0 || index >= MAX_TODOS) return;
+
+    if (is_completed) {
+        lv_obj_set_style_bg_color(todo_items[index], COLOR_COMPLETED, 0);
+        lv_obj_set_style_text_color(todo_title_labels[index], COLOR_TEXT_GRAY, 0);
+        lv_obj_set_style_text_decor(todo_title_labels[index], LV_TEXT_DECOR_STRIKETHROUGH, 0);
+        lv_obj_set_style_text_color(todo_deadline_labels[index], COLOR_TEXT_GRAY, 0);
+    } else {
+        lv_obj_set_style_bg_color(todo_items[index], COLOR_PENDING, 0);
+        lv_obj_set_style_text_color(todo_title_labels[index], COLOR_TEXT, 0);
+        lv_obj_set_style_text_decor(todo_title_labels[index], LV_TEXT_DECOR_NONE, 0);
+        lv_obj_set_style_text_color(todo_deadline_labels[index], COLOR_TEXT_GRAY, 0);
+    }
+}
+
+/**
+ * @brief LVGL 单次定时器回调：在下一个 tick 执行 HTTP/MQTT cmd
+ *
+ * 流程：
+ *   click callback → apply_item_visual（样式已脏） → lv_timer_handler 返回并刷屏
+ *   → 下一次 lv_timer_handler → 本回调触发 → 发 HTTP → 失败则回退
+ *
+ * 这样用户能在 HTTP 发出之前就看到 UI 变化，实现真正的乐观更新。
+ */
+static void cmd_execute_timer_cb(lv_timer_t *t)
+{
+    cmd_ctx_t *ctx = (cmd_ctx_t *)t->user_data;
+
+    const char *todo_id = current_todo_list.items[ctx->index].id;
+    const char *list_id = current_todo_list.items[ctx->index].listId;
+
+    esp_err_t ret = todo_client_set_completed(todo_id, list_id, ctx->new_status);
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "命令发送失败，回退 UI");
+        current_todo_list.items[ctx->index].is_completed = ctx->prev_status;
+        apply_item_visual(ctx->index, ctx->prev_status);
+    } else {
+        ESP_LOGI(TAG, "命令已确认");
+    }
+
+    click_processing = false;
+    free(ctx);
+    lv_timer_del(t);
+}
+
+/**
+ * @brief TODO项点击事件回调（短按：乐观更新）
+ *
+ * ① 立即更新 UI 样式（本次 lv_timer_handler 末尾刷屏，用户看到变化）
+ * ② 通过单次 lv_timer 将 HTTP/MQTT cmd 推迟到下一个 LVGL tick 执行
+ * ③ cmd 失败时在 timer 回调里回退 UI
  */
 static void todo_item_clicked_cb(lv_event_t *e)
 {
@@ -101,60 +163,62 @@ static void todo_item_clicked_cb(lv_event_t *e)
         ESP_LOGI(TAG, "忽略长按后的点击事件");
         return;
     }
-    
+
     if (click_processing) {
         ESP_LOGI(TAG, "点击正在处理中，忽略重复点击");
         return;
     }
-    
+
     uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
     if (now - last_click_time < CLICK_DEBOUNCE_MS) {
         ESP_LOGI(TAG, "点击间隔过短 (%lu ms)，忽略抖动", now - last_click_time);
         return;
     }
-    
-    lv_obj_t *item = lv_event_get_target(e);
+
     int index = (int)(intptr_t)lv_event_get_user_data(e);
-    
-    if (index < current_todo_list.count) {
-        const char *todo_id = current_todo_list.items[index].id;
-        const char *list_id = current_todo_list.items[index].listId;
-        bool current_status = current_todo_list.items[index].is_completed;
-        bool new_status = !current_status;
-        
-        ESP_LOGI(TAG, "TODO[%d] 点击，切换状态: %s -> %s (listId: %s)", 
-                 index, current_status ? "完成" : "未完成", new_status ? "完成" : "未完成", list_id);
-        
-        click_processing = true;
-        last_click_time = now;
-        
-        esp_err_t ret = todo_client_set_completed(todo_id, list_id, new_status);
-        
-        if (ret == ESP_OK) {
-            ESP_LOGI(TAG, "服务器状态更新成功");
-            current_todo_list.items[index].is_completed = new_status;
-            
-            if (new_status) {
-                lv_obj_set_style_bg_color(item, COLOR_COMPLETED, 0);
-                lv_obj_set_style_text_color(todo_title_labels[index], COLOR_TEXT_GRAY, 0);
-                lv_obj_set_style_text_decor(todo_title_labels[index], LV_TEXT_DECOR_STRIKETHROUGH, 0);
-                if (todo_deadline_labels[index]) {
-                    lv_obj_set_style_text_color(todo_deadline_labels[index], COLOR_TEXT_GRAY, 0);
-                }
-            } else {
-                lv_obj_set_style_bg_color(item, COLOR_PENDING, 0);
-                lv_obj_set_style_text_color(todo_title_labels[index], COLOR_TEXT, 0);
-                lv_obj_set_style_text_decor(todo_title_labels[index], LV_TEXT_DECOR_NONE, 0);
-                if (todo_deadline_labels[index]) {
-                    lv_obj_set_style_text_color(todo_deadline_labels[index], COLOR_TEXT_GRAY, 0);
-                }
-            }
-        } else {
-            ESP_LOGE(TAG, "服务器状态更新失败");
-        }
-        
-        click_processing = false;
+    if (index >= current_todo_list.count) {
+        return;
     }
+
+    bool prev_status = current_todo_list.items[index].is_completed;
+    bool new_status  = !prev_status;
+
+    ESP_LOGI(TAG, "TODO[%d] 点击: %s → %s",
+             index,
+             prev_status ? "完成" : "未完成",
+             new_status  ? "完成" : "未完成");
+
+    /* ① 立即改样式——本次 lv_timer_handler() 结束时刷屏，用户先看到变化 */
+    current_todo_list.items[index].is_completed = new_status;
+    apply_item_visual(index, new_status);
+
+    click_processing = true;
+    last_click_time  = now;
+
+    /* ② 分配上下文，通过单次 lv_timer 将 cmd 推迟到下一个 LVGL tick */
+    cmd_ctx_t *ctx = malloc(sizeof(cmd_ctx_t));
+    if (!ctx) {
+        /* 内存不足时退化为同步执行 */
+        ESP_LOGW(TAG, "malloc 失败，退化为同步发送");
+        esp_err_t ret = todo_client_set_completed(
+            current_todo_list.items[index].id,
+            current_todo_list.items[index].listId,
+            new_status);
+        if (ret != ESP_OK) {
+            current_todo_list.items[index].is_completed = prev_status;
+            apply_item_visual(index, prev_status);
+        }
+        click_processing = false;
+        return;
+    }
+
+    ctx->index      = index;
+    ctx->new_status = new_status;
+    ctx->prev_status= prev_status;
+
+    /* period=10ms，单次触发（repeat_count=1） */
+    lv_timer_t *cmd_timer = lv_timer_create(cmd_execute_timer_cb, 10, ctx);
+    lv_timer_set_repeat_count(cmd_timer, 1);
 }
 
 /**
@@ -336,32 +400,30 @@ void todo_ui_update(const todo_list_t *list)
     
     for (int i = 0; i < count && i < MAX_TODOS; i++) {
         lv_obj_clear_flag(todo_items[i], LV_OBJ_FLAG_HIDDEN);
-        
+
         lv_label_set_text(todo_title_labels[i], list->items[i].title);
-        
-        if (strlen(list->items[i].last_modified_date) >= 16) {
-            char datetime_str[20] = {0};
-            snprintf(datetime_str, sizeof(datetime_str), "%.2s-%.2s %.2s:%.2s",
-                     &list->items[i].last_modified_date[5],   // 月
-                     &list->items[i].last_modified_date[8],   // 日
-                     &list->items[i].last_modified_date[11],  // 时
-                     &list->items[i].last_modified_date[14]); // 分
-            lv_label_set_text(todo_deadline_labels[i], datetime_str);
+
+        /* 时间标签：
+         *   "YYYY-MM-DD HH:MM"（len>=16）→ "MM-DD HH:MM"
+         *   "YYYY-MM-DD"       （len>=10）→ "MM-DD"
+         *   其余                           → 空
+         */
+        const char *ds  = list->items[i].last_modified_date;
+        int         dsl = (int)strlen(ds);
+        if (dsl >= 16) {
+            char buf[12] = {0};
+            snprintf(buf, sizeof(buf), "%.2s-%.2s %.2s:%.2s",
+                     ds + 5, ds + 8, ds + 11, ds + 14);
+            lv_label_set_text(todo_deadline_labels[i], buf);
+        } else if (dsl >= 10) {
+            char buf[8] = {0};
+            snprintf(buf, sizeof(buf), "%.2s-%.2s", ds + 5, ds + 8);
+            lv_label_set_text(todo_deadline_labels[i], buf);
         } else {
             lv_label_set_text(todo_deadline_labels[i], "");
         }
-        
-        if (list->items[i].is_completed) {
-            lv_obj_set_style_bg_color(todo_items[i], COLOR_COMPLETED, 0);
-            lv_obj_set_style_text_color(todo_title_labels[i], COLOR_TEXT_GRAY, 0);
-            lv_obj_set_style_text_decor(todo_title_labels[i], LV_TEXT_DECOR_STRIKETHROUGH, 0);
-            lv_obj_set_style_text_color(todo_deadline_labels[i], COLOR_TEXT_GRAY, 0);
-        } else {
-            lv_obj_set_style_bg_color(todo_items[i], COLOR_PENDING, 0);
-            lv_obj_set_style_text_color(todo_title_labels[i], COLOR_TEXT, 0);
-            lv_obj_set_style_text_decor(todo_title_labels[i], LV_TEXT_DECOR_NONE, 0);
-            lv_obj_set_style_text_color(todo_deadline_labels[i], COLOR_TEXT_GRAY, 0);
-        }
+
+        apply_item_visual(i, list->items[i].is_completed);
     }
 }
 

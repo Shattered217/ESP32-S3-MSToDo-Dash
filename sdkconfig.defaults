@@ -30,9 +30,13 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
 # WiFi 功能已启用
 
-# TODO App 配置（请根据实际情况修改）
-# 注意：这些是默认值，首次编译后请运行 idf.py menuconfig 修改为你的实际配置
-CONFIG_TODO_SERVER_URL="http://192.168.1.100:5000"
-CONFIG_TODO_API_KEY="esp32-todo-secret-key-2025"
+# TODO App 配置（请运行 idf.py menuconfig 修改为实际配置）
+# 连接模式: HTTP(LAN，ESP32 主动拉取) 或 MQTT(WAN，订阅 broker)
+CONFIG_TODO_MODE_HTTP=y
 CONFIG_WIFI_SSID="YourWiFiSSID"
 CONFIG_WIFI_PASSWORD="YourWiFiPassword"
+# 通用配置
+CONFIG_TODO_DEVICE_ID="esp32-1"
+# HTTP 模式配置
+CONFIG_TODO_BRIDGE_URL="http://192.168.1.10:7070"
+CONFIG_TODO_HTTP_REFRESH_INTERVAL_S=300
